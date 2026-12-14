@@ -754,6 +754,14 @@ if(BUILD_TESTING)
   endif()
 
   if(TARGET flashrt_cpp_csrc_core)
+    add_executable(test_csrc_merged_geglu_fp16 tests/test_csrc_merged_geglu_fp16.cu)
+    target_link_libraries(test_csrc_merged_geglu_fp16 PRIVATE flashrt_cpp_csrc_core)
+    set_target_properties(test_csrc_merged_geglu_fp16 PROPERTIES
+      CUDA_ARCHITECTURES ${FLASHRT_CPP_PI05_CUDA_ARCH}
+      CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+    add_test(NAME csrc_merged_geglu_fp16 COMMAND test_csrc_merged_geglu_fp16)
+    set_tests_properties(csrc_merged_geglu_fp16 PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(test_csrc_bf16_operations
       tests/test_csrc_bf16_operations.cu)
     target_link_libraries(test_csrc_bf16_operations PRIVATE

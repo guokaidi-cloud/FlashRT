@@ -141,6 +141,13 @@ void bias_gelu_inplace_bf16_strict(__nv_bfloat16* x,
 // ── Gate GELU Mul Merged ──
 // Input: (seq, 2*half_dim), gate = [:, :half_dim], up = [:, half_dim:]
 template<typename T>
+__device__ __forceinline__ T merged_geglu_value(T gate, T up) {
+    float g = to_f32(gate);
+    float gelu = g / (1.0f + expf(-1.5957691216057308f * g * (1.0f + 0.044715f * g * g)));
+    return from_f32<T>(gelu * to_f32(up));
+}
+
+template<typename T>
 __global__ void gate_geglu_merged_kernel(const T* __restrict__ merged,
                                              T* __restrict__ out,
                                              int seq, int half_dim) {
@@ -150,10 +157,8 @@ __global__ void gate_geglu_merged_kernel(const T* __restrict__ merged,
         int row = idx / half_dim;
         int col = idx % half_dim;
         int full_dim = half_dim * 2;
-        float g = to_f32(merged[row * full_dim + col]);
-        float u = to_f32(merged[row * full_dim + half_dim + col]);
-        float gelu = g / (1.0f + expf(-1.5957691216057308f * g * (1.0f + 0.044715f * g * g)));
-        out[idx] = from_f32<T>(gelu * u);
+        out[idx] = merged_geglu_value(merged[row * full_dim + col],
+                                      merged[row * full_dim + half_dim + col]);
     }
 }
 
@@ -166,9 +171,39 @@ void gate_geglu_merged(const __nv_bfloat16* merged, __nv_bfloat16* out,
     int blocks = (total + 255) / 256;
     gate_geglu_merged_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(merged, out, seq, half_dim);
 }
+
+namespace {
+struct alignas(8) Half4 { __half values[4]; };
+
+__global__ void gate_geglu_merged_fp16x4_kernel(const Half4* __restrict__ merged,
+                                                Half4* __restrict__ out,
+                                                int groups, int groups_per_row) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= groups) return;
+
+    // Skip the up half of each preceding row in the merged input.
+    int gate_idx = idx + (idx / groups_per_row) * groups_per_row;
+    Half4 gate = merged[gate_idx];
+    Half4 up = merged[gate_idx + groups_per_row];
+    Half4 result;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        result.values[i] = merged_geglu_value(gate.values[i], up.values[i]);
+    out[idx] = result;
+}
+}  // namespace
+
 void gate_geglu_merged_fp16(const __half* merged, __half* out,
                                 int seq, int half_dim, cudaStream_t stream) {
     int total = seq * half_dim;
+    if (half_dim % 4 == 0 && reinterpret_cast<uintptr_t>(merged) % alignof(Half4) == 0 &&
+        reinterpret_cast<uintptr_t>(out) % alignof(Half4) == 0) {
+        int groups = total / 4;
+        gate_geglu_merged_fp16x4_kernel<<<(groups + 255) / 256, 256, 0, stream>>>(
+            reinterpret_cast<const Half4*>(merged), reinterpret_cast<Half4*>(out),
+            groups, half_dim / 4);
+        return;
+    }
     int blocks = (total + 255) / 256;
     gate_geglu_merged_kernel<__half><<<blocks, 256, 0, stream>>>(merged, out, seq, half_dim);
 }
